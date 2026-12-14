@@ -10,6 +10,7 @@ void main() async {
   final storageService = await LocalStorageService.create();
   final themeController = ThemeController(storageService);
   final wordService = WordService();
+  await wordService.ensureLoaded(5);
   final wordRepository = WordRepositoryImpl(
     wordService: wordService,
     storageService: storageService,

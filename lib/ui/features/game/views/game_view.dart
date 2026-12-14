@@ -1,28 +1,33 @@
 import 'dart:math';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../../../../domain/models/game_mode.dart';
 import '../../../../domain/models/letter_evaluation.dart';
 import '../../../core/app_colors.dart';
+import '../../stats/views/stats_dialog.dart';
 import '../view_models/game_view_model.dart';
 
 class GameView extends StatefulWidget {
   final GameViewModel viewModel;
+  final bool highContrast;
 
   const GameView({
     super.key,
     required this.viewModel,
+    this.highContrast = false,
   });
 
   @override
   State<GameView> createState() => _GameViewState();
 }
 
-class _GameViewState extends State<GameView>
-    with SingleTickerProviderStateMixin {
+class _GameViewState extends State<GameView> with TickerProviderStateMixin {
   final FocusNode _focusNode = FocusNode();
   late AnimationController _shakeController;
+  late AnimationController _flipController;
   bool _dialogShown = false;
+  int? _flippingRowIndex;
 
   @override
   void initState() {
@@ -31,6 +36,10 @@ class _GameViewState extends State<GameView>
       vsync: this,
       duration: const Duration(milliseconds: 500),
     );
+    _flipController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 900),
+    );
     widget.viewModel.addListener(_onViewModelUpdate);
   }
 
@@ -38,6 +47,7 @@ class _GameViewState extends State<GameView>
   void dispose() {
     widget.viewModel.removeListener(_onViewModelUpdate);
     _shakeController.dispose();
+    _flipController.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -45,8 +55,21 @@ class _GameViewState extends State<GameView>
   void _onViewModelUpdate() {
     if (widget.viewModel.shakingRowIndex != null &&
         !_shakeController.isAnimating) {
+      if (widget.viewModel.hapticsEnabled) {
+        HapticFeedback.mediumImpact();
+      }
       _shakeController.forward(from: 0.0).then((_) {
         widget.viewModel.clearShake();
+      });
+    }
+
+    if (widget.viewModel.animatingRowIndex != null) {
+      _flippingRowIndex = widget.viewModel.animatingRowIndex;
+      widget.viewModel.clearAnimatingRow();
+      _flipController.forward(from: 0.0).then((_) {
+        if (mounted) {
+          setState(() => _flippingRowIndex = null);
+        }
       });
     }
 
@@ -61,6 +84,9 @@ class _GameViewState extends State<GameView>
 
     if (widget.viewModel.isGameOver && !_dialogShown) {
       _dialogShown = true;
+      if (widget.viewModel.isGameWon && widget.viewModel.hapticsEnabled) {
+        HapticFeedback.heavyImpact();
+      }
       Future.delayed(const Duration(milliseconds: 1400), () {
         if (mounted) {
           _showGameOverDialog();
@@ -71,22 +97,30 @@ class _GameViewState extends State<GameView>
 
   String _generateShareText() {
     final buffer = StringBuffer();
-    final title = widget.viewModel.mode == GameMode.daily
-        ? 'Daily Word #${widget.viewModel.dailyNumber}'
-        : 'Daily Word (Random)';
-    final score = widget.viewModel.isGameWon
-        ? '${widget.viewModel.guesses.length}/6'
-        : 'X/6';
-    buffer.writeln('$title $score\n');
+    final vm = widget.viewModel;
+    final hardSuffix = vm.hardMode ? '*' : '';
+    final title = switch (vm.mode) {
+      GameMode.daily => 'Daily Word #${vm.dailyNumber}',
+      GameMode.archive => 'Daily Word #${vm.dailyNumber} (Archive)',
+      GameMode.random => vm.wordLength == 5
+          ? 'Daily Word (Random)'
+          : 'Daily Word (${vm.wordLength}-Letter Random)',
+      GameMode.custom => 'Daily Word (Custom)',
+    };
+    final score = vm.isGameWon ? '${vm.guesses.length}/6' : 'X/6';
+    buffer.writeln('$title $score$hardSuffix\n');
 
-    for (final row in widget.viewModel.evaluations) {
+    final correctEmoji = widget.highContrast ? '🟧' : '🟩';
+    final presentEmoji = widget.highContrast ? '🟦' : '🟨';
+
+    for (final row in vm.evaluations) {
       for (final eval in row) {
         switch (eval) {
           case LetterEvaluation.correct:
-            buffer.write('🟩');
+            buffer.write(correctEmoji);
             break;
           case LetterEvaluation.present:
-            buffer.write('🟨');
+            buffer.write(presentEmoji);
             break;
           case LetterEvaluation.absent:
             buffer.write('⬛');
@@ -101,19 +135,39 @@ class _GameViewState extends State<GameView>
     return buffer.toString().trimRight();
   }
 
+  String _timeUntilNextDaily() {
+    final now = DateTime.now().toUtc();
+    final nextMidnight = DateTime.utc(now.year, now.month, now.day + 1);
+    final diff = nextMidnight.difference(now);
+    final h = diff.inHours.toString().padLeft(2, '0');
+    final m = (diff.inMinutes % 60).toString().padLeft(2, '0');
+    final s = (diff.inSeconds % 60).toString().padLeft(2, '0');
+    return '$h:$m:$s';
+  }
+
+  Future<void> _lookupWord(String word) async {
+    final uri = Uri.parse('https://en.wiktionary.org/wiki/${word.toLowerCase()}');
+    if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+      await launchUrl(uri);
+    }
+  }
+
   void _showGameOverDialog() {
+    final vm = widget.viewModel;
+    final correctColor = AppColors.correctColor(highContrast: widget.highContrast);
+
     showDialog(
       context: context,
       barrierDismissible: true,
-      builder: (context) {
+      builder: (dialogContext) {
         return Dialog(
-          backgroundColor: AppColors.dialogBackground(context),
+          backgroundColor: AppColors.dialogBackground(dialogContext),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(8),
-            side: BorderSide(color: AppColors.dividerColor(context)),
+            side: BorderSide(color: AppColors.dividerColor(dialogContext)),
           ),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 320),
               child: Column(
@@ -122,35 +176,50 @@ class _GameViewState extends State<GameView>
                   FittedBox(
                     fit: BoxFit.scaleDown,
                     child: Text(
-                      widget.viewModel.isGameWon
-                          ? 'CONGRATULATIONS'
-                          : 'GAME OVER',
+                      vm.isGameWon ? 'CONGRATULATIONS' : 'GAME OVER',
                       style: TextStyle(
                         fontSize: 20,
                         fontWeight: FontWeight.w900,
                         letterSpacing: 2.0,
-                        color: AppColors.text(context),
+                        color: AppColors.text(dialogContext),
                       ),
                     ),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 12),
                   Text(
-                    widget.viewModel.isGameWon
-                        ? 'You solved the word in ${widget.viewModel.guesses.length}/6 tries!'
-                        : 'The word was ${widget.viewModel.targetWord}.',
+                    vm.isGameWon
+                        ? 'You solved the word in ${vm.guesses.length}/6 tries!'
+                        : 'The word was ${vm.targetWord}.',
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       fontSize: 16,
-                      color: AppColors.text(context),
+                      color: AppColors.text(dialogContext),
                     ),
                   ),
-                  const SizedBox(height: 24),
+                  if (vm.mode == GameMode.daily) ...[
+                    const SizedBox(height: 12),
+                    StreamBuilder<int>(
+                      stream: Stream.periodic(const Duration(seconds: 1), (i) => i),
+                      builder: (context, _) {
+                        return Text(
+                          'Next Daily in ${_timeUntilNextDaily()}',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.5,
+                            color: AppColors.absent,
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                  const SizedBox(height: 20),
                   SizedBox(
                     width: double.infinity,
                     height: 48,
                     child: ElevatedButton(
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: AppColors.correct,
+                        backgroundColor: correctColor,
                         foregroundColor: AppColors.textLight,
                         elevation: 0,
                         shape: RoundedRectangleBorder(
@@ -160,8 +229,8 @@ class _GameViewState extends State<GameView>
                       onPressed: () async {
                         final text = _generateShareText();
                         await Clipboard.setData(ClipboardData(text: text));
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
+                        if (dialogContext.mounted) {
+                          ScaffoldMessenger.of(dialogContext).showSnackBar(
                             SnackBar(
                               content: const Text(
                                 'Copied result to clipboard!',
@@ -171,7 +240,7 @@ class _GameViewState extends State<GameView>
                                   color: AppColors.textLight,
                                 ),
                               ),
-                              backgroundColor: AppColors.text(context),
+                              backgroundColor: AppColors.text(dialogContext),
                               behavior: SnackBarBehavior.floating,
                               duration: const Duration(seconds: 2),
                               shape: RoundedRectangleBorder(
@@ -198,23 +267,92 @@ class _GameViewState extends State<GameView>
                       ),
                     ),
                   ),
-                  if (widget.viewModel.mode == GameMode.random) ...[
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: SizedBox(
+                          height: 44,
+                          child: OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: AppColors.text(dialogContext),
+                              side: BorderSide(
+                                color: AppColors.dividerColor(dialogContext),
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            ),
+                            onPressed: () => _lookupWord(vm.targetWord),
+                            child: const Text(
+                              'DEFINE',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                letterSpacing: 0.8,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (vm.mode == GameMode.daily || vm.mode == GameMode.random) ...[
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: SizedBox(
+                            height: 44,
+                            child: OutlinedButton(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: AppColors.text(dialogContext),
+                                side: BorderSide(
+                                  color: AppColors.dividerColor(dialogContext),
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                              ),
+                              onPressed: () {
+                                showDialog(
+                                  context: dialogContext,
+                                  builder: (_) => StatsDialog(
+                                    wordRepository: vm.wordRepository,
+                                    initialIsDaily: vm.mode == GameMode.daily,
+                                    highContrast: widget.highContrast,
+                                    highlightGuessCount:
+                                        vm.isGameWon ? vm.guesses.length : null,
+                                  ),
+                                );
+                              },
+                              child: const Text(
+                                'STATS',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  letterSpacing: 0.8,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  if (vm.mode == GameMode.random) ...[
                     const SizedBox(height: 10),
                     SizedBox(
                       width: double.infinity,
                       height: 48,
                       child: OutlinedButton(
                         style: OutlinedButton.styleFrom(
-                          foregroundColor: AppColors.text(context),
-                          side: BorderSide(color: AppColors.text(context)),
+                          foregroundColor: AppColors.text(dialogContext),
+                          side: BorderSide(color: AppColors.text(dialogContext)),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(4),
                           ),
                         ),
                         onPressed: () {
                           _dialogShown = false;
-                          Navigator.pop(context);
-                          widget.viewModel.initializeGame();
+                          Navigator.pop(dialogContext);
+                          vm.initializeGame();
                         },
                         child: const Text(
                           'PLAY AGAIN',
@@ -233,14 +371,16 @@ class _GameViewState extends State<GameView>
                     height: 48,
                     child: OutlinedButton(
                       style: OutlinedButton.styleFrom(
-                        foregroundColor: AppColors.text(context),
-                        side: BorderSide(color: AppColors.dividerColor(context)),
+                        foregroundColor: AppColors.text(dialogContext),
+                        side: BorderSide(
+                          color: AppColors.dividerColor(dialogContext),
+                        ),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(4),
                         ),
                       ),
                       onPressed: () {
-                        Navigator.pop(context);
+                        Navigator.pop(dialogContext);
                         Navigator.pop(context);
                       },
                       child: const Text(
@@ -265,16 +405,23 @@ class _GameViewState extends State<GameView>
   void _handleKeyEvent(KeyEvent event) {
     if (event is KeyDownEvent) {
       if (event.logicalKey == LogicalKeyboardKey.enter) {
-        widget.viewModel.onKey('ENTER');
+        _onKeyTap('ENTER');
       } else if (event.logicalKey == LogicalKeyboardKey.backspace) {
-        widget.viewModel.onKey('BACKSPACE');
+        _onKeyTap('BACKSPACE');
       } else {
         final char = event.character?.toUpperCase();
         if (char != null && RegExp(r'^[A-Z]$').hasMatch(char)) {
-          widget.viewModel.onKey(char);
+          _onKeyTap(char);
         }
       }
     }
+  }
+
+  void _onKeyTap(String key) {
+    if (widget.viewModel.hapticsEnabled && !widget.viewModel.isGameOver) {
+      HapticFeedback.lightImpact();
+    }
+    widget.viewModel.onKey(key);
   }
 
   @override
@@ -286,9 +433,14 @@ class _GameViewState extends State<GameView>
       child: ListenableBuilder(
         listenable: widget.viewModel,
         builder: (context, _) {
-          final title = widget.viewModel.mode == GameMode.daily
-              ? 'Daily Challange'
-              : 'Random';
+          final vm = widget.viewModel;
+          final title = switch (vm.mode) {
+            GameMode.daily => 'Daily Challange',
+            GameMode.random =>
+              vm.wordLength == 5 ? 'Random' : 'Random (${vm.wordLength})',
+            GameMode.archive => 'Archive #${vm.dailyNumber}',
+            GameMode.custom => 'Custom (${vm.wordLength})',
+          };
 
           return Scaffold(
             backgroundColor: AppColors.background(context),
@@ -319,13 +471,13 @@ class _GameViewState extends State<GameView>
                     ),
                   ),
                   actions: [
-                    if (widget.viewModel.mode == GameMode.random)
+                    if (vm.mode == GameMode.random)
                       IconButton(
                         icon: Icon(Icons.refresh, color: AppColors.text(context)),
                         tooltip: 'New Word',
                         onPressed: () {
                           _dialogShown = false;
-                          widget.viewModel.initializeGame();
+                          vm.initializeGame();
                         },
                       )
                     else
@@ -343,10 +495,10 @@ class _GameViewState extends State<GameView>
                       Expanded(
                         child: Center(
                           child: AspectRatio(
-                            aspectRatio: 5 / 6,
+                            aspectRatio: vm.wordLength / 6,
                             child: ConstrainedBox(
-                              constraints: const BoxConstraints(
-                                maxWidth: 350,
+                              constraints: BoxConstraints(
+                                maxWidth: vm.wordLength == 6 ? 400 : 350,
                                 maxHeight: 420,
                               ),
                               child: Padding(
@@ -376,7 +528,7 @@ class _GameViewState extends State<GameView>
                       const SizedBox(height: 12),
                     ],
                   ),
-                  if (widget.viewModel.toastMessage != null)
+                  if (vm.toastMessage != null)
                     Positioned(
                       top: 16,
                       left: 0,
@@ -399,7 +551,7 @@ class _GameViewState extends State<GameView>
                             ],
                           ),
                           child: Text(
-                            widget.viewModel.toastMessage!,
+                            vm.toastMessage!,
                             style: TextStyle(
                               color: AppColors.background(context),
                               fontSize: 14,
@@ -421,48 +573,86 @@ class _GameViewState extends State<GameView>
 
   Widget _buildRow(int rowIndex) {
     Widget rowContent;
-    final guesses = widget.viewModel.guesses;
-    final evaluations = widget.viewModel.evaluations;
-    final currentInput = widget.viewModel.currentInput;
+    final vm = widget.viewModel;
+    final len = vm.wordLength;
+    final guesses = vm.guesses;
+    final evaluations = vm.evaluations;
+    final currentInput = vm.currentInput;
 
     if (rowIndex < guesses.length) {
       final guess = guesses[rowIndex];
       final eval = evaluations[rowIndex];
+      final isFlipping = _flippingRowIndex == rowIndex;
       rowContent = Row(
-        children: List.generate(5, (colIndex) {
+        children: List.generate(len, (colIndex) {
+          if (isFlipping) {
+            return Expanded(
+              child: AnimatedBuilder(
+                animation: _flipController,
+                builder: (context, _) {
+                  final start = (colIndex * 0.12).clamp(0.0, 0.5);
+                  final end = (start + 0.45).clamp(0.0, 1.0);
+                  final t = ((_flipController.value - start) / (end - start))
+                      .clamp(0.0, 1.0);
+                  final angle = t * pi;
+                  final showEval = t >= 0.5;
+                  final displayAngle = showEval ? pi - angle : angle;
+                  return Transform(
+                    alignment: Alignment.center,
+                    transform: Matrix4.identity()
+                      ..setEntry(3, 2, 0.001)
+                      ..rotateX(displayAngle),
+                    child: _buildTile(
+                      char: guess[colIndex],
+                      evaluation: showEval ? eval[colIndex] : null,
+                      wordLength: len,
+                    ),
+                  );
+                },
+              ),
+            );
+          }
           return Expanded(
             child: _buildTile(
               char: guess[colIndex],
               evaluation: eval[colIndex],
+              wordLength: len,
             ),
           );
         }),
       );
     } else if (rowIndex == guesses.length) {
       rowContent = Row(
-        children: List.generate(5, (colIndex) {
-          final char = colIndex < currentInput.length
-              ? currentInput[colIndex]
-              : '';
+        children: List.generate(len, (colIndex) {
+          final char = colIndex < currentInput.length ? currentInput[colIndex] : '';
           return Expanded(
-            child: _buildTile(
-              char: char,
-              isCurrentRow: true,
+            child: TweenAnimationBuilder<double>(
+              key: ValueKey('r${rowIndex}_c${colIndex}_$char'),
+              tween: Tween(begin: char.isEmpty ? 1.0 : 0.9, end: 1.0),
+              duration: const Duration(milliseconds: 110),
+              builder: (context, scale, child) {
+                return Transform.scale(scale: scale, child: child);
+              },
+              child: _buildTile(
+                char: char,
+                isCurrentRow: true,
+                wordLength: len,
+              ),
             ),
           );
         }),
       );
     } else {
       rowContent = Row(
-        children: List.generate(5, (colIndex) {
+        children: List.generate(len, (colIndex) {
           return Expanded(
-            child: _buildTile(char: ''),
+            child: _buildTile(char: '', wordLength: len),
           );
         }),
       );
     }
 
-    if (widget.viewModel.shakingRowIndex == rowIndex) {
+    if (vm.shakingRowIndex == rowIndex) {
       return AnimatedBuilder(
         animation: _shakeController,
         builder: (context, child) {
@@ -483,6 +673,7 @@ class _GameViewState extends State<GameView>
     required String char,
     LetterEvaluation? evaluation,
     bool isCurrentRow = false,
+    int wordLength = 5,
   }) {
     Color backgroundColor = AppColors.background(context);
     Color borderColor = AppColors.emptyBorderColor(context);
@@ -492,12 +683,14 @@ class _GameViewState extends State<GameView>
       textColor = AppColors.textLight;
       switch (evaluation) {
         case LetterEvaluation.correct:
-          backgroundColor = AppColors.correct;
-          borderColor = AppColors.correct;
+          final c = AppColors.correctColor(highContrast: widget.highContrast);
+          backgroundColor = c;
+          borderColor = c;
           break;
         case LetterEvaluation.present:
-          backgroundColor = AppColors.present;
-          borderColor = AppColors.present;
+          final c = AppColors.presentColor(highContrast: widget.highContrast);
+          backgroundColor = c;
+          borderColor = c;
           break;
         case LetterEvaluation.absent:
           backgroundColor = AppColors.absent;
@@ -521,7 +714,7 @@ class _GameViewState extends State<GameView>
         child: Text(
           char,
           style: TextStyle(
-            fontSize: 26,
+            fontSize: wordLength == 6 ? 22 : 26,
             fontWeight: FontWeight.bold,
             color: textColor,
           ),
@@ -569,10 +762,12 @@ class _GameViewState extends State<GameView>
           textColor = AppColors.textLight;
           switch (status) {
             case LetterEvaluation.correct:
-              backgroundColor = AppColors.correct;
+              backgroundColor =
+                  AppColors.correctColor(highContrast: widget.highContrast);
               break;
             case LetterEvaluation.present:
-              backgroundColor = AppColors.present;
+              backgroundColor =
+                  AppColors.presentColor(highContrast: widget.highContrast);
               break;
             case LetterEvaluation.absent:
               backgroundColor = AppColors.absent;
@@ -609,7 +804,7 @@ class _GameViewState extends State<GameView>
                 borderRadius: BorderRadius.circular(4),
                 child: InkWell(
                   borderRadius: BorderRadius.circular(4),
-                  onTap: () => widget.viewModel.onKey(key),
+                  onTap: () => _onKeyTap(key),
                   child: Center(child: child),
                 ),
               ),
