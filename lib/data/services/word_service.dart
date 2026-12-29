@@ -24,7 +24,8 @@ class WordService {
         _words6 ??= await _loadList('assets/words/words_6.txt');
         break;
       default:
-        _targets5 ??= await _loadList('assets/words/targets_5.txt');
+        _targets5 ??= (await _loadList('assets/words/targets_5.txt'))
+          ..shuffle(Random(20261123));
         _valid5 ??= await _loadList('assets/words/valid_5.txt');
         break;
     }
